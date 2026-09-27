@@ -1,0 +1,304 @@
+#!/usr/bin/env nix-shell
+#!nix-shell -i dash -p curl gawk jq nix
+# shellcheck shell=dash
+set -eu
+
+release_tag=
+output=
+
+usage() {
+	echo "Usage: resolve-components [RELEASE-TAG] [OUTPUT]"
+	echo
+	echo "	--help  Show this help message."
+}
+
+# Argument parsing
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--help)
+			usage; exit 0 ;;
+		-*)
+			echo "Error: Unknown option $1" >&2
+			usage
+			exit 1 ;;
+		*)
+			# Positional arguments
+			if [ -z "$release_tag" ]; then
+				release_tag="$1"
+				shift
+			elif [ -z "$output" ]; then
+				output="$1"
+				shift
+			else
+				echo "Error: Too many arguments" >&2
+				usage
+				exit 1
+		   fi
+		   ;;
+	esac
+done
+
+if [ -z "$release_tag" ]; then
+	echo "Missing RELEASE_TAG argument." >&2
+	exit 1
+fi
+
+output="${output:-pkgs/development/espressif/components.nix}"
+
+echo "─── Resolving component SHAs for crosstool-NG release $release_tag ───" >&2
+
+# Optional token to raise the GitHub API rate limit above the
+# unauthenticated 60 requests/hour.
+GitHub_API() {
+	if [ -n "${GITHUB_TOKEN:-}" ]; then
+		curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+	else
+		curl -fsSL "$@"
+	fi
+}
+
+get_GitHub_API_for() {
+	owner="$1"
+	repository="$2"
+	echo "https://api.github.com/repos/${owner}/${repository}/git"
+}
+
+# Resolve a tag (falling back to a branch) to a commit SHA.
+# Annotated tags are peeled to the underlying commit: fetchers need
+# commit SHAs, not tag-object SHAs.
+resolve_to_commit() {
+	local owner="$1" repository="$2" ref="$3"
+	local API_URL body SHA TYPE tag_body
+
+	API_URL=$(get_GitHub_API_for "$owner" "$repository")
+
+	body=$(GitHub_API "${API_URL}/ref/tags/${ref}" || true)
+	SHA=$(printf '%s\n' "$body" | jq -r '.object.sha // empty')
+	TYPE=$(printf '%s\n' "$body" | jq -r '.object.type // empty')
+	if [ -z "$SHA" ]; then
+		# Else try as a branch ref
+		body=$(GitHub_API "${API_URL}/ref/heads/${ref}" || true)
+		SHA=$(printf '%s\n' "$body" | jq -r '.object.sha // empty')
+		TYPE=$(printf '%s\n' "$body" | jq -r '.object.type // empty')
+	fi
+	if [ -z "$SHA" ]; then
+		echo "ERROR: Could not resolve ${owner}/${repository}/${ref}" >&2
+		printf '%s\n' "$body" | jq -r '.message // empty' >&2
+		exit 1
+	fi
+	if [ "$TYPE" = "tag" ]; then
+		tag_body=$(GitHub_API "${API_URL}/tags/${SHA}")
+		SHA=$(printf '%s\n' "$tag_body" | jq -r '.object.sha // empty')
+		if [ -z "$SHA" ]; then
+			echo "ERROR: Could not peel tag ${owner}/${repository}/${ref}" >&2
+			exit 1
+		fi
+	fi
+	echo "$SHA"
+}
+
+# Fetch the top-level tree of the crosstool-NG release tag once, so the
+# gitlink lookups below share a single tag → commit → tree resolution.
+echo "Resolving crosstool-NG release tree …" >&2
+CT_API_URL=$(get_GitHub_API_for "espressif" "crosstool-NG")
+CT_commit=$(resolve_to_commit "espressif" "crosstool-NG" "$release_tag")
+CT_commit_body=$(GitHub_API "${CT_API_URL}/commits/${CT_commit}")
+CT_tree=$(printf '%s\n' "$CT_commit_body" | jq -r '.tree.sha // empty')
+if [ -z "$CT_tree" ]; then
+	echo "ERROR: Commit $CT_commit has no tree (possibly not found)" >&2
+	printf '%s\n' "$CT_commit_body" | jq -r '.message // empty' >&2
+	exit 1
+fi
+TREE_BODY=$(GitHub_API "${CT_API_URL}/trees/${CT_tree}")
+
+# Look up a submodule gitlink SHA from the already-fetched release tree.
+# Gitlinks always point at commits, so no peeling is needed here.
+get_gitlink() {
+	local name="$1" SHA
+
+	SHA=$(printf '%s\n' "$TREE_BODY" | jq -r --arg name "$name" '
+			[.tree[] | select(.type == "commit" and .path == $name)] | .[0].sha // empty
+		' 2>/dev/null || true)
+	if [ -z "$SHA" ]; then
+		echo "ERROR: Could not find gitlink $name in tree of $release_tag (tree: $CT_tree)" >&2
+		exit 1
+	fi
+	echo "$SHA"
+}
+
+# Read the crosstool.config from the release tag.
+# This gives us the component tag names (e.g., esp-16.2.0_20260914).
+CONFIG_URL="https://raw.githubusercontent.com/espressif/crosstool-NG/${release_tag}/samples/xtensa-esp-elf/crosstool.config"
+CONFIG_BODY=$(GitHub_API "$CONFIG_URL")
+
+if [ -z "$CONFIG_BODY" ]; then
+	echo "ERROR: Could not fetch crosstool.config from tag $release_tag" >&2
+	exit 1
+fi
+
+get_config_value() {
+	printf '%s\n' "$CONFIG_BODY" | gawk -v key="$1" '$0 ~ "^" key "=" { gsub(/"/, ""); sub(key "=", ""); print; exit }'
+}
+
+# The single place tarball URLs are constructed. The pinset records the
+# exact URL that was hashed, so the consumer never rebuilds it.
+# NOTE: commit archives live at .../archive/<rev>.tar.gz (no /refs/ segment).
+tarball_url() {
+	echo "https://github.com/$1/$2/archive/$3.tar.gz"
+}
+
+# Prefetch the codeload tarball at a URL and return the SRI hash.
+prefetch_tarball_hash() {
+	local hex
+
+	hex=$(nix-prefetch-url --unpack --type sha256 "$1")
+	nix-hash --type sha256 --to-sri "$hex"
+}
+
+# Does this commit still exist upstream? (History rewrites can orphan the
+# SHA a crosstool-NG release tree pins via gitlink.)
+commit_exists() {
+	local owner="$1" repository="$2" rev="$3"
+
+	GitHub_API "$(get_GitHub_API_for "$owner" "$repository")/commits/${rev}" >/dev/null 2>&1
+}
+
+default_branch() {
+	GitHub_API "https://api.github.com/repos/$1/$2" | jq -r '.default_branch // "master"'
+}
+
+# Resolve one fork component (tag → commit → hash).
+# Sets R_REV, R_URL, R_HASH, R_NOTE.
+resolve_fork() {
+	local owner="$1" repository="$2" tag="$3"
+
+	R_REV=$(resolve_to_commit "$owner" "$repository" "$tag")
+	R_URL=$(tarball_url "$owner" "$repository" "$R_REV")
+	R_HASH=$(prefetch_tarball_hash "$R_URL")
+	R_NOTE=
+	printf "	%s (%s): %s\n" "$repository" "$tag" "$R_REV" >&2
+}
+
+# Resolve one submodule component (gitlink SHA → hash).
+# If the pinned gitlink no longer exists upstream (rewritten history),
+# fall back to the default-branch HEAD and record the substitution in
+# R_NOTE so the pinset stays honest. Sets R_REV, R_URL, R_HASH, R_NOTE.
+resolve_submodule() {
+	local owner="$1" repository="$2" path="$3" want branch
+
+	want=$(get_gitlink "$path")
+	R_NOTE=
+	if commit_exists "$owner" "$repository" "$want"; then
+		R_REV=$want
+	else
+		branch=$(default_branch "$owner" "$repository")
+		R_REV=$(resolve_to_commit "$owner" "$repository" "$branch")
+		R_NOTE="gitlink $want missing upstream; using $branch HEAD"
+		printf "	WARNING: %s gitlink %s not found upstream, falling back to %s HEAD %s\n" \
+			"$repository" "$want" "$branch" "$R_REV" >&2
+	fi
+	R_URL=$(tarball_url "$owner" "$repository" "$R_REV")
+	R_HASH=$(prefetch_tarball_hash "$R_URL")
+	printf "	%s: %s\n" "$repository" "$R_REV" >&2
+}
+
+# Now resolve each component to a commit SHA.
+echo >&2
+echo "Resolving component tags → commit SHAs …" >&2
+
+GCC_tag=$(get_config_value "CT_GCC_DEVEL_BRANCH")
+binutils_tag=$(get_config_value "CT_BINUTILS_DEVEL_BRANCH")
+picolibc_tag=$(get_config_value "CT_PICOLIBC_DEVEL_BRANCH")
+newlib_tag=$(get_config_value "CT_NEWLIB_DEVEL_BRANCH")
+
+resolve_fork "espressif" "gcc" "$GCC_tag"
+GCC_rev=$R_REV; GCC_url=$R_URL; GCC_hash=$R_HASH; GCC_note=$R_NOTE
+resolve_fork "espressif" "binutils-gdb" "$binutils_tag"
+binutils_rev=$R_REV; binutils_url=$R_URL; binutils_hash=$R_HASH; binutils_note=$R_NOTE
+resolve_fork "espressif" "picolibc" "$picolibc_tag"
+picolibc_rev=$R_REV; picolibc_url=$R_URL; picolibc_hash=$R_HASH; picolibc_note=$R_NOTE
+resolve_fork "espressif" "newlib-esp32" "$newlib_tag"
+newlib_rev=$R_REV; newlib_url=$R_URL; newlib_hash=$R_HASH; newlib_note=$R_NOTE
+
+# Resolve submodule gitlinks from the crosstool tree.
+echo >&2
+echo "Resolving submodule gitlinks from crosstool-NG tree …" >&2
+
+resolve_submodule "espressif" "xtensa-overlays" "overlays"
+overlays_rev=$R_REV; overlays_url=$R_URL; overlays_hash=$R_HASH; overlays_note=$R_NOTE
+resolve_submodule "espressif" "xtensa-dynconfig" "xtensa-dynconfig"
+dynconfig_rev=$R_REV; dynconfig_url=$R_URL; dynconfig_hash=$R_HASH; dynconfig_note=$R_NOTE
+resolve_submodule "espressif" "esp-toolchain-bin-wrappers" "esp-toolchain-bin-wrappers"
+wrappers_rev=$R_REV; wrappers_url=$R_URL; wrappers_hash=$R_HASH; wrappers_note=$R_NOTE
+
+# Generate the components.nix file.
+# Uniform schema: every component is { rev, url, hash } — the exact URL
+# that was hashed, so the consumer fetches it directly without
+# rebuilding anything. A "note" attribute records any fallback.
+echo >&2
+printf "Writing $output … " >&2
+
+# "note" lines record fallback from a pinned SHA (see resolve_submodule);
+# they expand to nothing when there is no note.
+[ -n "$GCC_note" ] && GCC_note_line="      note = \"$GCC_note\";" || GCC_note_line=
+[ -n "$binutils_note" ] && binutils_note_line="      note = \"$binutils_note\";" || binutils_note_line=
+[ -n "$picolibc_note" ] && picolibc_note_line="      note = \"$picolibc_note\";" || picolibc_note_line=
+[ -n "$newlib_note" ] && newlib_note_line="      note = \"$newlib_note\";" || newlib_note_line=
+[ -n "$overlays_note" ] && overlays_note_line="      note = \"$overlays_note\";" || overlays_note_line=
+[ -n "$dynconfig_note" ] && dynconfig_note_line="      note = \"$dynconfig_note\";" || dynconfig_note_line=
+[ -n "$wrappers_note" ] && wrappers_note_line="      note = \"$wrappers_note\";" || wrappers_note_line=
+
+cat <<EOF_NIX >"$output"
+# DO NOT EDIT! This file is generated by resolve-components
+# Usage: ./resolve-components [RELEASE-TAG] [OUTPUT]
+# See: pkgs/development/espressif/resolve-components
+{
+  release = "${release_tag}";
+
+  components = {
+    gcc = {
+      rev = "${GCC_rev}";
+      url = "${GCC_url}";
+      hash = "${GCC_hash}";
+${GCC_note_line}    };
+    binutils-gdb = {
+      rev = "${binutils_rev}";
+      url = "${binutils_url}";
+      hash = "${binutils_hash}";
+${binutils_note_line}    };
+    picolibc = {
+      rev = "${picolibc_rev}";
+      url = "${picolibc_url}";
+      hash = "${picolibc_hash}";
+${picolibc_note_line}    };
+    newlib = {
+      rev = "${newlib_rev}";
+      url = "${newlib_url}";
+      hash = "${newlib_hash}";
+${newlib_note_line}    };
+    overlays = {
+      rev = "${overlays_rev}";
+      url = "${overlays_url}";
+      hash = "${overlays_hash}";
+${overlays_note_line}    };
+    dynconfig = {
+      rev = "${dynconfig_rev}";
+      url = "${dynconfig_url}";
+      hash = "${dynconfig_hash}";
+${dynconfig_note_line}    };
+    bin-wrappers = {
+      rev = "${wrappers_rev}";
+      url = "${wrappers_url}";
+      hash = "${wrappers_hash}";
+${wrappers_note_line}    };
+  };
+}
+EOF_NIX
+
+if command -v nixfmt >/dev/null 2>&1; then
+	nixfmt "$output"
+fi
+
+echo "done." >&2
+# vim: filetype=sh
+# vim: noet ci pi sts=0
