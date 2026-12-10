@@ -1,0 +1,227 @@
+#!/usr/bin/env nix-shell
+#!nix-shell --pure -i cosh -p cacert cosh git nix nixfmt
+# vim: ft=cosh ci pi noet :
+getopts import
+
+# Globals
+quiet var
+release-tag var
+output-file var
+crosstool-NG-trees var
+crosstool-NG-config# var
+h(owner espressif repository crosstool-NG) crosstool-NG# var!
+
+# Logging utilities
+: log
+	quiet @; not; if
+		eprintln
+	then
+	,,
+
+: ☠
+	eprintln; 1 exit
+	,,
+
+# Cfg vocab
+: >cfg
+	cfg-str var!
+	h() hsh var!
+	# loops lines turning valid rows into a hash
+	begin
+		cfg-str @; shift; dup; is-null; if
+			drop; leave
+		else;
+			# Matches cfg line
+			chomp; dup; "^[0-9A-Za-z_]+=.*$" m; if
+				"=" split; hsh @; swap; shift-all; set; hsh !
+			else;
+				drop
+			then
+		then
+	0 until
+	hsh @
+	,,
+
+# Git vocab
+: git.object-ID?
+	hash var!
+	hash @; is-str; hash @; "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"; m; and
+	,,
+
+: git.ls-remote-tag
+	depth; 2 <; if
+		"git.ls-remote-tag requires 2 args" ☠
+	then
+	# remote, then tag
+	tag var!
+	remote var!
+	# Annotated tags are peeled to the underlying commit: API needs commit SHAs,
+	# not tag-object SHAs.
+	tag @; "refs/tags/" swap; ++; "^{}"; ++
+	remote @;
+	{git ls-remote {} --tags {}};
+	,,
+
+# GitHub vocab
+https://api.github.com GitHub.JSON-API.base-URL var!
+
+h(
+	Accept "application/vnd.github+json"
+	X-GitHub-API-Version "2022-11-28"
+) GitHub.JSON-API.headers# var!
+
+: GitHub.set-bearer-token-if-found
+	GITHUB_TOKEN getenv; token var!
+	token @; is-null; token @; "" =; or; if
+	else
+		token @; "Bearer {}" fmt
+		GitHub.JSON-API.headers# @; Authorization rot; set
+		GitHub.JSON-API.headers# !
+	then
+	,,
+
+: GitHub.JSON-API.get
+	URL var!
+	h(method GET)
+	URL @; url swap; set
+	GitHub.JSON-API.headers# @; headers swap; set
+	http
+	,,
+
+: GitHub.JSON-API.Git-commits
+	# h(owner … repository … rev …)
+	hsh var!
+	hsh @; rev get; hsh @; repository get; hsh @; owner get
+	GitHub.JSON-API.base-URL @
+	"{}/repos/{}/{}/git/commits/{}" fmt
+	,,
+
+: GitHub.JSON-API.Git-trees
+	# h(owner … repository … tree …)
+	hsh var!
+	hsh @; tree get; hsh @; repository get; hsh @; owner get
+	GitHub.JSON-API.base-URL @
+	"{}/repos/{}/{}/git/trees/{}" fmt
+	,,
+
+: GitHub.archive-tarball
+	# h(owner … repository … rev …)
+	hsh var!
+	hsh @; rev get; hsh @; repository get; hsh @; owner get
+	"https://github.com/{}/{}/archive/{}.tar.gz" fmt
+	,,
+
+# Program vocab
+: parse-options
+	(
+		h(
+			short h
+			long help
+			type "bool"
+			default .f
+			doc "Show help text."
+		)
+		h(
+			short q
+			long quiet
+			type "bool"
+			default .f
+			doc "Suppress error messages."
+		)
+		h(
+			short o
+			long output
+			type "str"
+			default "pkgs/development/espressif/components.nix"
+			doc "Path to output file for the components.nix to be made."
+		)
+		h(
+			short t
+			long release-tag
+			type "str"
+			required .t
+			doc "crosstool-NG release tag to get components for"
+		)
+	) getopts
+
+	# ignore positional args — all options will be supplied thru explicit flags
+	# (since that’s all the built-in usage text supports)
+	drop
+
+	options var!
+
+	options @; help get; if
+		options @; getopts._usage-text; println
+		0 exit
+	then
+
+   # set globals
+	options @; output get; output-file !
+	options @; release-tag get; release-tag !
+	options @; quiet get; quiet !
+	,,
+
+# Using git ls-remote as it is rate-limited & throttled less by Microsoft
+: resolve-remote-tag
+	git.ls-remote-tag
+	0 get; "\t" split; 0 get; chomp
+	dup; git.object-ID?; if;
+	else;
+		drop; "Invalid Git object ID: " swap; ++; ☠
+	then
+	,,
+
+: resolve-tree-SHA
+	hsh var!
+	hsh @; GitHub.JSON-API.Git-commits; GitHub.JSON-API.get; tree get; tree var!
+	tree @; is-null; tree @; sha exists; not; or; if
+		hsh @; GitHub.JSON-API.Git-commits; "No Git tree found for: {}" fmt; ☠
+	else
+	tree @; sha get
+	,,
+
+: resolve-crosstool-NG-tree
+	"⁘ Resolving crosstool-NG release tree …" log
+	release-tag @; cwd; "{}/crosstool-NG-tree_{}.json" fmt; file var!
+	file @; is-file; if
+		"JSON File found!" log
+		file @; f<; from-json; crosstool-NG-trees !
+	else;
+		# KEEP
+		"https://github.com/espressif/crosstool-NG"; release-tag @; resolve-remote-tag
+		release-tag @; "crosstool-NG tag «{}»: {0}" fmt; log
+		crosstool-NG# @; rev rot; set
+		resolve-tree-SHA
+		"crosstool-NG tree: {0}" fmt; log
+		crosstool-NG# @; tree rot; set
+		GitHub.JSON-API.Git-trees; GitHub.JSON-API.get; crosstool-NG-trees !
+		# /KEEP
+
+		crosstool-NG-trees @; to-json; file @; f>
+	then
+	,,
+
+: resolve-crosstool-NG-config
+	"⁘ Resolving crosstool-NG config …" log
+	release-tag @; cwd; "{}/crosstool-NG-config_{}.cfg" fmt; file var!
+	file @; is-file; if
+		"Cfg File found!" log
+		file @; f<
+	else;
+		# KEEP
+		release-tag @; "https://raw.githubusercontent.com/espressif/crosstool-NG/{}/samples/xtensa-esp-elf/crosstool.config" fmt; URL var!
+		URL @; GitHub.JSON-API.get
+		dup; empty; if
+			drop; URL @; "No config found for: {}" fmt; ☠
+		then
+		# /KEEP
+		dup; file @; f>
+	then
+	>cfg; crosstool-NG-config# !
+	,,
+
+# Main
+parse-options
+GitHub.set-bearer-token-if-found
+resolve-crosstool-NG-tree
+resolve-crosstool-NG-config
