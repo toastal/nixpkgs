@@ -1,0 +1,432 @@
+#!/usr/bin/env nix-shell
+#!nix-shell --pure -i cosh -p cacert cosh git nix nixfmt
+# vim: ft=cosh ci pi noet :
+getopts import
+
+# Globals
+quiet var
+concurrent-requests var
+release-tag var
+output-file var
+crosstool-NG-trees var
+crosstool-NG-config# var
+h(owner espressif repository crosstool-NG) crosstool-NG# var!
+(fork submodule) component-types var!
+(
+	h(
+		name binutils
+		type 0
+		owner espressif
+		repository binutils-gdb
+		cfg-URL CT_BINUTILS_DEVEL_URL
+		cfg-branch CT_BINUTILS_DEVEL_BRANCH
+	)
+	h(
+		name gcc
+		type 0
+		owner espressif
+		repository gcc
+		cfg-URL CT_GCC_DEVEL_URL
+		cfg-branch CT_GCC_DEVEL_BRANCH
+	)
+	h(
+		name newlib-esp32
+		type 0
+		owner espressif
+		repository newlib-esp32
+		cfg-URL CT_NEWLIB_DEVEL_URL
+		cfg-branch CT_NEWLIB_DEVEL_BRANCH
+	)
+	h(
+		name picolibc
+		type 0
+		owner espressif
+		repository picolibc
+		cfg-URL CT_PICOLIBC_DEVEL_URL
+		cfg-branch CT_PICOLIBC_DEVEL_BRANCH
+	)
+	h(name bin-wrappers type 1 owner espressif repository esp-toolchain-bin-wrappers)
+	h(name dynconfig type 1 owner espressif repository xtensa-dynconfig)
+	h(name overlays type 1 owner espressif repository xtensa-overlays)
+) espressif-components var!
+
+# Logging utlis
+#: log
+#	quiet @; not; eprintln; then
+
+: log
+	quiet @; if
+		drop
+	else
+		funcall; eprintln
+	then
+	,,
+
+: ☠
+	funcall; eprintln; 1 exit
+	,,
+
+# Conditional utils
+: cond
+	default var!
+	conditions var!
+	arg var!
+	conditions @; [0 get; arg @; swap; funcall] first
+	dup; is-null; if
+		drop; default @
+	else
+		1 get
+	then
+	arg @; swap; funcall
+	,,
+
+# Cfg vocab
+: >cfg
+	cfg-str var!
+	h() h# var!
+	# loops lines turning valid rows into a hash
+	begin
+		cfg-str @; shift; dup; is-null; if
+			drop; leave
+		else
+			# Matches cfg line; no comments
+			chomp; dup; "^[0-9A-Za-z_]+=.*$" m; if
+				"=" split; h# @; swap; shift-all; set; h# !
+			else
+				drop
+			then
+		then
+	0 until
+	h# @
+	,,
+
+# Git vocab
+: git.object-ID?
+	dup; is-str; swap; "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"; m; and
+	,,
+
+: git.ls-remote-branch
+	depth; 2 <; if
+		"git.ls-remote-tag requires 2 args" ☠
+	then
+	# remote, then branch
+	swap
+	{git ls-remote {} --branch {}};
+	,,
+
+: git.ls-remote-tag
+	depth; 2 <; if
+		"git.ls-remote-tag requires 2 args" ☠
+	then
+	# remote, then tag
+	tag var!
+	remote var!
+	# Annotated tags are peeled to the underlying commit: API needs commit SHAs,
+	# not tag-object SHAs.
+	tag @; "refs/tags/" swap; ++; "^{}"; ++
+	remote @;
+	{git ls-remote {} --tags {}};
+	,,
+
+# GitHub API utils
+https://api.github.com GitHub.JSON-API.base-URL var!
+
+h(
+	Accept "application/vnd.github+json"
+	X-GitHub-API-Version "2022-11-28"
+) GitHub.JSON-API.headers# var!
+
+: GitHub.set-bearer-token-if-found
+	GITHUB_TOKEN getenv
+	dup; is-str; over empty; not; and; if
+		"Bearer {}" fmt; GitHub.JSON-API.headers# @; Authorization rot; set
+		GitHub.JSON-API.headers# !
+	else
+		drop
+	then
+	,,
+
+: GitHub.JSON-API.get
+	URL var!
+	h(method GET)
+	URL @; url swap; set
+	GitHub.JSON-API.headers# @; headers swap; set
+	http
+	,,
+
+: GitHub.JSON-API.Git-commits
+	# h(owner … repository … rev …)
+	h# var!
+	h# @; rev get; h# @; repository get; h# @; owner get
+	GitHub.JSON-API.base-URL @
+	"{}/repos/{}/{}/git/commits/{}" fmt
+	,,
+
+: GitHub.JSON-API.Git-trees
+	# h(owner … repository … tree …)
+	h# var!
+	r# @; tree get; r# @; repository get; r# @; owner get
+	GitHub.JSON-API.base-URL @
+	"{}/repos/{}/{}/git/trees/{}" fmt
+	,,
+
+: GitHub.archive-tarball
+	# h(owner … repository … rev …)
+	h# var!
+	h# @; rev get; h# @; repository get; h# @; owner get
+	"https://github.com/{}/{}/archive/{}.tar.gz" fmt
+	,,
+
+# Program vocab
+: parse-options
+	(
+		h(
+			short h
+			long help
+			type "bool"
+			default .f
+			doc "Show help text."
+		)
+		h(
+			short q
+			long quiet
+			type "bool"
+			default .f
+			doc "Suppress error messages."
+		)
+		h(
+			long concurrent-requests
+			type "int"
+			default -1
+			doc "Number of concurrent request to be sent off to APIs (currently only GitHub). Rate limits can/will apply."
+		)
+		h(
+			short o
+			long output
+			type "str"
+			default "pkgs/development/espressif/components.nix"
+			doc "Path to output file for the components.nix to be made."
+		)
+		h(
+			short t
+			long release-tag
+			type "str"
+			required .t
+			doc "crosstool-NG release tag to get components for"
+		)
+	) getopts
+
+	# ignore positional args — all options will be supplied thru explicit flags
+	# (since that’s all the built-in usage text supports)
+	drop
+
+	options var!
+
+	options @; help get; if
+		options @; getopts._usage-text; println
+		0 exit
+	then
+
+   # set globals
+	options @; output get; output-file !
+	options @; release-tag get; release-tag !
+	options @; quiet get; quiet !
+	options @; concurrent-requests get; concurrent-requests !
+	,,
+
+# Use some heuristics to set a reasonable default if unset (-1)
+: set-concurrent-requests
+	concurrent-requests @; 1 <; if
+		# If one has a GitHub token, rate limits are higher
+		default-reqs var
+		GITHUB_TOKEN getenv; chomp; empty; if
+			2 default-reqs !
+		else
+			4 default-reqs !
+		then
+		# Don’t request more than cores requested
+		NIX_BUILD_CORES getenv; dup; is-int; not; over; 0 >; or; if
+			drop; default-reqs @
+		else
+			(); swap; push; default-req @; push; min
+		then; concurrent-requests !
+	then
+	,,
+
+# Using git ls-remote as it is rate-limited & throttled less by Microsoft
+: resolve-remote-tag
+	git.ls-remote-tag
+	0 get; "\t" split; 0 get; chomp
+	dup; git.object-ID?; if;
+	else
+		drop; "Invalid Git object ID: " swap; ++; ☠
+	then
+	,,
+
+: resolve-tree-SHA
+	h# var!
+	h# @; GitHub.JSON-API.Git-commits; GitHub.JSON-API.get; tree get; tree var!
+	tree @; is-null; tree @; sha exists; not; or; if
+		h# @; GitHub.JSON-API.Git-commits; "No Git tree found for: {}" fmt; ☠
+	else
+	tree @; sha get
+	,,
+
+: resolve-crosstool-NG-tree
+	[release-tag @; "⁘ Resolving crosstool-NG release tree for {} …" fmt] log
+	release-tag @; cwd; "{}/crosstool-NG-tree_{}.json" fmt; file var!
+	file @; is-file; if
+		["JSON File found!"] log
+		file @; f<; from-json; crosstool-NG-trees !
+	else
+		# KEEP
+		"https://github.com/espressif/crosstool-NG"; release-tag @; resolve-remote-tag
+		[release-tag @; "crosstool-NG tag «{}»: {0}" fmt] log
+		crosstool-NG# @; rev rot; set
+		resolve-tree-SHA
+		["crosstool-NG tree: {0}" fmt] log
+		crosstool-NG# @; tree rot; set
+		GitHub.JSON-API.Git-trees; GitHub.JSON-API.get; crosstool-NG-trees !
+		# /KEEP
+		crosstool-NG-trees @; to-json; file @; f>
+	then
+	,,
+
+: resolve-crosstool-NG-config
+	["⁘ Resolving crosstool-NG config …"] log
+	release-tag @; cwd; "{}/crosstool-NG-config_{}.config" fmt; file var!
+	file @; is-file; if
+		["Cfg file found!"] log
+		file @; f<
+	else
+		# KEEP
+		release-tag @; "https://raw.githubusercontent.com/espressif/crosstool-NG/{}/samples/xtensa-esp-elf/crosstool.config" fmt; URL var!
+		URL @; GitHub.JSON-API.get
+		dup; empty; if
+			drop; URL @; "No config found for: {}" fmt; ☠
+		then
+		# /KEEP
+		dup; file @; f>
+	then
+	>cfg; crosstool-NG-config# !
+	,,
+
+: fetchzip>SRI-hash
+	{nix-prefetch-url --unpack --type sha256 {}};
+	{nix-hash --type sha256 --to-sri} |; shift; chomp
+	,,
+
+: resolve-fork
+	h# var!
+	h# @; name get; name var!
+	#h# @; owner get; owner var!
+	#h# @; repository get; repository var!
+	crosstool-NG-config# @; h# @; cfg-URL get; get; URL var!
+	crosstool-NG-config# @; h# @; cfg-branch get; get; branch var!
+	branch @; name @; release-tag @; cwd; "{}/espressif_fork-{}_{}-{}.txt" fmt; file var!
+	file @; is-file; if
+		[repository @; name @; "{} {} file found!" fmt] log
+		file @; f<; shift; chomp
+	else
+		# KEEP
+		URL @; branch @; git.ls-remote-branch
+		0 get; "\t" split; 0 get; chomp
+		h# @; rev rot; set
+		GitHub.archive-tarball
+		fetchzip>SRI-hash
+		dup; empty; if
+			drop; name @; "No hash found for: {}" fmt; ☠
+		then
+		# /KEEP
+		dup; (); swap; push; file @; f>
+	then
+	,,
+
+: resolve-submodule
+	h# var!
+	h# @; name get; name var!
+	h# @; rev get; rev var!
+	name @; release-tag @; cwd; "{}/espressif_submodule-{}_{}.txt" fmt; file var!
+	file @; is-file; if
+		[rev @; name @; "{} {} file found!" fmt] log
+		file @; f<
+	else
+		# {nix-prefetch-url --unpack --type sha256 {}}
+		"0000000000000000000000000000000000000000000000000000000000000000" fake-SHA-256 var!
+		fake-SHA-256 @; SHA-256>SRI-hash
+	then
+	,,
+
+: resolve-component-tag
+	# h(owner … repository …)
+	h# var!
+	XXXXXX rev var!
+	h# @; name get; name var!
+	h# @; rev @; rev swap; set; GitHub.archive-tarball; URL var!
+	h# @; (
+		([type get; 0 =] [resolve-fork])
+		([type get; 1 =] [resolve-submodule])
+	) [type get; "Unknown component type: {}" ☠] cond; SRI-hash var!
+
+	[
+		SRI-hash @
+		rev @
+		component-types @; h# @; type get; get
+		name @
+		"{} ({}):\n\t{}\n\t{}" fmt
+	] log
+
+	h()
+	name @; name swap; set
+	URL @; URL swap; set
+	SRI-hash @; SRI-hash swap; set
+	,,
+
+: resolve-component-tags
+	["⁘ Resolving components …"] log
+	concurrent-requests @;
+	espressif-components @;
+	[resolve-component-tag] rot; pmapn
+	,,
+
+: component>named-nix-line
+	h# var!
+	h# @; SRI-hash get
+	h# @; URL get
+	h# @; name get
+	# NOTE: there are some string-related quirks/bugs that haven’t been merged
+	"{} = fetchzip \{ url = \"{}\"; hash = \"{}\"; \};;" fmt
+	,,
+
+: write-components-nix
+	final-component-tags var!
+	["⁘ Writing components.nix …"] log
+	(
+		"# DO NOT EDIT! This file is generated by resolve-components\n"
+		"# See: pkgs/development/espressif/resolve-components\n"
+		"{fetchzip}: {"
+	)
+	release-tag @; "release-tag = \"{}\"; components = \{" fmt; push
+	final-component-tags @; [component>named-nix-line] map
+	++
+	(
+		"}; }"
+	)
+	++
+
+	output-file @; f>
+	output-file @; "nixfmt {}" fmt; exec; 0 =; not; if
+		"Nixfmt failed" ☠
+	then
+	[output-file @; "Written + formatted to: {}" fmt] log
+	,,
+
+# Main
+parse-options
+set-concurrent-requests
+GitHub.set-bearer-token-if-found
+resolve-crosstool-NG-tree
+resolve-crosstool-NG-config
+
+resolve-component-tags; take-all
+write-components-nix
