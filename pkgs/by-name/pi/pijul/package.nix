@@ -26,7 +26,27 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-VNmIja07dgfMgB7g8XxugEv8LrsnXNyMCJpfFoijhKY=";
   };
 
-  cargoHash = "sha256-LIvFveN3NhQUXWu809S7GviLKwcsS2E6Wt/vFku4fVE=";
+  cargoHash = "sha256-megrqOo2vHUVIv0JtoE3VGwtUMk6oMKbgGoFP0Oswa0=";
+
+  # Enable P-256 (ecdsa-sha2-nistp256) SSH key support.
+  #
+  # thrussh & thrussh-keys gate this behind the `p256` feature. Nothing in
+  # Pijul’s dependency chain enables it. The vendored thrussh-keys 0.44.0
+  # p256 impl uses rand 0.9 OsRng, but p256 0.13 (rand_core 0.6) expects
+  # rand_core 0.6 OsRng; patch it.
+  #
+  # TODO: drop when pijul/thrussh-keys enable p256 upstream.
+  cargoPatches = [
+    ./enable-p256-ssh-keys.patch
+  ];
+
+  postPatch = ''
+    cargoDepsCopy="$(realpath "../$(stripHash "$cargoDeps")")"
+    substituteInPlace "$cargoDepsCopy"/source-registry-0/thrussh-keys-0.44.0/src/key.rs \
+      --replace-fail \
+        '&mut rand::rngs::OsRng::default(),' \
+        '&mut p256::elliptic_curve::rand_core::OsRng,'
+  '';
 
   outputs = [
     "out"
